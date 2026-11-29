@@ -413,6 +413,30 @@ def get_playback_availability(item_id: int, part: int = 0) -> AvailabilityModel:
     return AvailabilityModel(**playback_url.availability(item_id, part))
 
 
+@router.get("/library_overview/titles", operation_id="get_library_overview")
+def get_library_overview() -> dict:
+    """The library by what can be played, for the dashboard: every title in each group."""
+
+    from program.db.db import db_session
+    from program.media.item import MediaItem
+    from program.services.streaming.library_health import library_health, overview
+
+    with db_session() as session:
+        rows = [
+            {
+                "id": item.id,
+                "title": item.log_string,
+                "type": item.type,
+                "tpdb_id": item.tpdb_id,
+                "poster_path": item.poster_path,
+                "state": (item.last_state or item.state).name,
+            }
+            for item in session.query(MediaItem).filter(MediaItem.type.in_(["movie", "episode"])).all()
+        ]
+
+    return overview(rows, library_health.by_item())
+
+
 @router.get("/link_audit/report", operation_id="get_link_audit_report")
 def get_link_audit_report() -> dict:
     """What the last (or running) TorBox link audit found and did."""

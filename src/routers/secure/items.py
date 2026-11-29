@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, object_session
 
+from program.services.streaming.library_health import shown_state
 from program.db import db_functions
 from program.db.db import db_session
 from program.media.collection import CollectionEntry
@@ -1295,7 +1296,7 @@ async def get_library_states(
 
             entry = LibraryStateEntry(
                 riven_id=item.id,
-                state=state.name if state else States.Unknown.name,
+                state=shown_state(item.id, state.name if state else States.Unknown.name),
                 title=item.title,
                 resolution=_item_resolution(item, files),
                 total_size=total_size,

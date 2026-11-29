@@ -69,6 +69,12 @@ class Box:
         self.deleted.append(str(tid))
 
 
+import program.services.streaming.recache as recache_module
+from program.services.streaming.library_health import LibraryHealth as _Health
+
+recache_module.library_health = _Health(links=lambda: [])
+
+
 def run(box, **kw):
     r = Recacher()
     r.remaps = []
@@ -146,8 +152,10 @@ def audit(account, ids, dry_run=False, repair_state="recaching"):
     rec = Recacher()
     sent = []
     rec.check = lambda name, box, repair=True: sent.append((name, now[0])) or SimpleNamespace(state=repair_state, message="m")
+    from program.services.streaming.library_health import LibraryHealth
+
     runner = LinkAudit(
-        repairer=rec, sleep=sleep, clock=lambda: now[0],
+        repairer=rec, sleep=sleep, clock=lambda: now[0], health=LibraryHealth(links=lambda: []),
         releases=lambda: [{"torrent_id": i, "filename": f"{i}.mp4", "title": i, "files": 1} for i in ids],
     )
     return runner.run(account, SETTINGS, dry_run), sent, waits
@@ -173,6 +181,29 @@ check("a failing TorBox is backed off from, then left", report["state"] == "fail
 
 report, sent, waits = audit(Account({str(i): EXPIRED for i in range(9)}), [str(i) for i in range(9)], repair_state="unknown")
 check("repeated failures end the run", report["finished_because"] == "TorBox kept failing" and len(sent) == 5)
+
+from program.services.streaming.library_health import PENDING, REDOWNLOADING, LibraryHealth, overview
+
+health = LibraryHealth(links=lambda: [(1, "torbox://10/0"), (1, "torbox://11/0"), (2, "torbox://12/0")])
+health.update({"10": REDOWNLOADING, "11": PENDING, "12": REDOWNLOADING})
+check("one waiting part keeps the title pending", health.by_item() == {1: PENDING, 2: REDOWNLOADING})
+health.update({"12": None})
+check("a healthy torrent clears the flag", 2 not in health.by_item())
+
+rows = [{"id": 1, "title": "a", "state": "Completed"}, {"id": 2, "title": "b", "state": "Completed"},
+        {"id": 3, "title": "c", "state": "Scraped"}, {"id": 4, "title": "d", "state": "Failed"},
+        {"id": 5, "title": "e", "state": "Completed"}]
+groups = overview(rows, {1: PENDING, 2: REDOWNLOADING})
+ids = {k: [r["id"] for r in v] for k, v in groups.items()}
+check("overview groups", ids == {"library": [1, 2, 3, 4, 5], "available": [5], "not_downloaded": [3, 4], "needs_redownload": [1], "queued": [2, 3]})
+
+own = LibraryHealth(links=lambda: [])
+account = Account({"1": HEALTHY, "2": EXPIRED})
+rec = Recacher()
+runner = LinkAudit(repairer=rec, sleep=lambda s: None, health=own,
+                   releases=lambda: [{"torrent_id": i, "filename": f"{i}.mp4", "title": i, "files": 1} for i in ("1", "2")])
+runner.run(account, SETTINGS, dry_run=True)
+check("even a dry run marks what is deleted", own.torrents() == {"2": PENDING})
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

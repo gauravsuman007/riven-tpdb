@@ -505,6 +505,8 @@ class MediaItem(MappedAsDataclass, Base, kw_only=True):
     def to_dict(self) -> dict[str, Any]:
         """Convert item to dictionary (API response)"""
 
+        from program.services.streaming.library_health import shown_state
+
         parent_title = self.title
         season_number = None
         episode_number = None
@@ -546,7 +548,8 @@ class MediaItem(MappedAsDataclass, Base, kw_only=True):
             "site_name": self.site_name,
             "performers": self.performers,
             "parent_ids": parent_ids,
-            "state": self.last_state.name if self.last_state else self.state.name,
+            # A release TorBox deleted is not "Completed" to anyone looking.
+            "state": shown_state(self.id, self.last_state.name if self.last_state else self.state.name),
             "aired_at": str(self.aired_at),
             "genres": self.genres,
             "is_anime": bool(self.is_anime),

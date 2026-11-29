@@ -31,6 +31,13 @@ from typing import Any
 
 from loguru import logger
 
+from program.services.streaming.library_health import (
+    PENDING,
+    REDOWNLOADING,
+    library_health,
+    torrent_id_of,
+)
+
 #: A release is not re-added again within this long of the last attempt.
 COOLDOWN = 6 * 60 * 60
 
@@ -234,6 +241,26 @@ class Recacher:
 
         return True
 
+    def _record(self, original_filename: str, before: dict[str, Any], found: Availability) -> None:
+        """Keep the status the library SHOWS in step with what TorBox said."""
+
+        status = {"missing": PENDING, "recaching": REDOWNLOADING}.get(found.state)
+
+        if found.state not in ("missing", "recaching", "present"):
+            return
+
+        after = self._load(original_filename) or before
+        old, new = torrent_id_of(before.get("link")), torrent_id_of(after.get("link"))
+        changes: dict[str, str | None] = {}
+
+        if old and old != new:
+            changes[old] = None
+
+        if new:
+            changes[new] = status
+
+        library_health.update(changes)
+
     # -- the repair ---------------------------------------------------------
 
     def check(self, original_filename: str, torbox: Any, *, repair: bool = True) -> Availability:
@@ -252,7 +279,9 @@ class Recacher:
             stored = self._load(original_filename) or stored
 
             try:
-                return self._check_locked(stored, torbox, repair)
+                found = self._check_locked(stored, torbox, repair)
+                self._record(original_filename, stored, found)
+                return found
             except Exception as e:
                 from program.services.streaming.playback_url import redact
 

@@ -31,6 +31,12 @@ from typing import Any
 
 from loguru import logger
 
+from program.services.streaming.library_health import (
+    PENDING,
+    REDOWNLOADING,
+    LibraryHealth,
+    library_health,
+)
 from program.services.streaming.recache import Recacher, is_gone, recacher
 
 #: A release sent again that is STILL gone is not worth sending nightly.
@@ -85,7 +91,9 @@ class LinkAudit:
         sleep: Callable[[float], None] | None = None,
         clock: Callable[[], float] = time.time,
         releases: Callable[[], list[dict[str, Any]]] = library_releases,
+        health: LibraryHealth = library_health,
     ) -> None:
+        self.health = health
         self.repairer = repairer
         self.report_path = report_path
         self.releases = releases
@@ -190,6 +198,9 @@ class LinkAudit:
 
         broken: list[dict[str, Any]] = []
         healthy = downloading = 0
+        shown: dict[str, str | None] = {}
+        known = self.health.torrents()
+        sent = {r.get("filename"): r for r in self.repairer.state.all().values()}
 
         for release in releases:
             torrent = torrents.get(release["torrent_id"])
@@ -204,12 +215,29 @@ class LinkAudit:
                     self.report["skipped"].append({**release, "why": "TorBox did not answer about it"})
                     continue
 
+            # Already sent again under a new id that the library is not linked to yet.
+            replacement = str((sent.get(release["filename"]) or {}).get("torrent_id") or "")
+            coming = torrents.get(replacement) if replacement != release["torrent_id"] else None
+
             if torrent is None or is_gone(torrent):
-                broken.append(release)
+                if coming is not None and not is_gone(coming):
+                    downloading += 1
+                    shown[release["torrent_id"]] = REDOWNLOADING
+                else:
+                    broken.append(release)
+                    shown[release["torrent_id"]] = PENDING
             elif torrent.get("download_present"):
                 healthy += 1
+                shown[release["torrent_id"]] = None
             else:
                 downloading += 1
+
+                # A first download is already shown by the item's own state;
+                # one that was flagged is a re-download in progress.
+                if known.get(release["torrent_id"]) or release["filename"] in sent:
+                    shown[release["torrent_id"]] = REDOWNLOADING
+
+        self.health.update(shown)
 
         self._save(
             state="repairing" if broken and not dry_run else "done",
