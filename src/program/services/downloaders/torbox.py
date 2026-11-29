@@ -869,6 +869,47 @@ class TorBoxDownloader(DownloaderBase):
 
         return None
 
+    def all_torrents(self, page_size: int = 1000, pause: float = 5.0) -> dict[str, dict]:
+        """Every torrent on the account, by id, in as few requests as possible.
+
+        Raises unless the WHOLE list was read: a partial one would make every
+        torrent on the unread pages look deleted.
+        """
+
+        assert self.api
+
+        found: dict[str, dict] = {}
+        offset = 0
+
+        while True:
+            response = self.api.session.get(
+                "torrents/mylist",
+                params={"bypass_cache": "true", "offset": offset, "limit": page_size},
+            )
+
+            self._maybe_backoff(response)
+
+            if not response.ok:
+                raise TorBoxError(self._handle_error(response))
+
+            page = self._payload(response)
+
+            if page is None:
+                page = []
+
+            if not isinstance(page, list):
+                raise TorBoxError("TorBox did not return a torrent list")
+
+            rows = [self._to_plain(row) for row in page]
+            new = [row for row in rows if str(row.get("id")) not in found]
+            found.update({str(row.get("id")): row for row in new})
+
+            if len(rows) < page_size or not new:
+                return found
+
+            offset += len(rows)
+            time.sleep(pause)
+
     def torrent_listing(self, torrent_id: int | str) -> dict | None:
         """TorBox's own record of one torrent, or None if the account has no
         such torrent. Raises when TorBox cannot be asked: "not answering" must

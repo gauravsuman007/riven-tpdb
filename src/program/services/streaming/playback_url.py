@@ -313,6 +313,33 @@ def availability(item_id: int, part: int = 0) -> dict:
 
     reason = ""
 
+    from program.media.item import MediaItem
+
+    with db_session() as session:
+        item = session.get(MediaItem, item_id)
+        parts = item.media_parts if item else []
+        entry = parts[part] if 0 <= part < len(parts) else None
+        filename, provider, saved = (
+            (entry.original_filename, entry.provider, entry.url) if entry else (None, None, None)
+        )
+
+    service = _provider_service(provider)
+    torbox = getattr(service, "service", service) if provider == "torbox" else None
+
+    if filename and torbox:
+        if saved and is_playable(saved) and 0 < probe_status(saved) < 400:
+            return answer(True, "ok", "Ready to play")
+
+        # One listing request, BEFORE asking for a link: for a deleted release
+        # that request fails slowly, with minutes of retries.
+        found = recacher.check(filename, torbox)
+
+        if found.state == "missing":
+            return answer(False, "missing", found.message + ". It could not be sent again yet.")
+
+        if found.state == "recaching":
+            return answer(False, "recaching", "TorBox had deleted this release. " + found.message + ".", found.progress)
+
     try:
         media = resolve(item_id, check=True, part=part)
         status = probe_status(media.url)
@@ -328,31 +355,5 @@ def availability(item_id: int, part: int = 0) -> dict:
             return answer(False, "no_file", str(refused.detail))
 
         reason = str(refused.detail)
-
-    with db_session() as session:
-        from program.media.item import MediaItem
-
-        item = session.get(MediaItem, item_id)
-        parts = item.media_parts if item else []
-        entry = parts[part] if 0 <= part < len(parts) else None
-        filename, provider = (entry.original_filename, entry.provider) if entry else (None, None)
-
-    service = _provider_service(provider)
-
-    if filename and provider == "torbox" and service:
-        found = recacher.check(filename, getattr(service, "service", service))
-
-        if found.state == "missing":
-            return answer(False, "missing", found.message + ". It could not be sent again yet.")
-
-        if found.state == "recaching":
-            return answer(False, "recaching", "TorBox had deleted this release. " + found.message + ".", found.progress)
-
-        if found.state == "present":
-            return answer(False, "provider_error", f"TorBox has the files but would not give a link ({reason}). Try again shortly.")
-
-        recacher.schedule(filename, getattr(service, "service", service))
-
-        return answer(False, "provider_error", f"{found.message} ({reason}).")
 
     return answer(False, "provider_error", f"Could not get a playable link: {reason}")

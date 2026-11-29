@@ -181,6 +181,16 @@ class ProgramScheduler:
                 "cron": {"day_of_week": "sun", "hour": 4, "minute": 30}
             }
 
+        # TorBox deletes releases after a while; find them overnight and send
+        # them again, slowly. Linking what has arrived runs through the day,
+        # because a download takes hours and lists no files until it has them.
+        if settings_manager.settings.downloaders.link_audit.enabled:
+            scheduled_functions[self._audit_debrid_links] = {
+                "cron": {"hour": settings_manager.settings.downloaders.link_audit.hour, "minute": 0}
+            }
+
+        scheduled_functions[self._link_recached] = {"interval": 15 * 60}
+
         # Library titles' TPDB data, fetched ahead of anyone opening them. Every
         # half hour picks up newly added titles; existing ones cost a cache read.
         from program.services.tpdb_warm import warm_library_tpdb
@@ -233,6 +243,18 @@ class ProgramScheduler:
         # uses, so there is exactly one place that decides what an add-on has
         # scheduled -- startup and reload cannot drift apart.
         self.refresh_addon_jobs()
+
+    def _audit_debrid_links(self) -> None:
+        from program.services.streaming.link_audit import link_audit, loaded_torbox
+
+        if torbox := loaded_torbox():
+            link_audit.start(torbox, settings_manager.settings.downloaders.link_audit)
+
+    def _link_recached(self) -> None:
+        from program.services.streaming.link_audit import link_audit, loaded_torbox
+
+        if torbox := loaded_torbox():
+            link_audit.link_arrivals(torbox)
 
     def _schedule_services(self) -> None:
         """Schedule each content service based on its update interval or webhook mode."""

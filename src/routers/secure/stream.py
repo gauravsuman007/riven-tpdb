@@ -413,6 +413,41 @@ def get_playback_availability(item_id: int, part: int = 0) -> AvailabilityModel:
     return AvailabilityModel(**playback_url.availability(item_id, part))
 
 
+@router.get("/link_audit/report", operation_id="get_link_audit_report")
+def get_link_audit_report() -> dict:
+    """What the last (or running) TorBox link audit found and did."""
+
+    from program.services.streaming.link_audit import link_audit
+
+    return link_audit.last_report()
+
+
+@router.post("/link_audit/run", operation_id="run_link_audit")
+def run_link_audit(dry_run: bool = False) -> dict:
+    """Start an audit now, in the background. ``dry_run`` only reports."""
+
+    from program.services.streaming.link_audit import link_audit, loaded_torbox
+
+    torbox = loaded_torbox()
+
+    if torbox is None:
+        raise HTTPException(status_code=409, detail="TorBox is not enabled")
+
+    if not link_audit.start(torbox, settings_manager.settings.downloaders.link_audit, dry_run):
+        raise HTTPException(status_code=409, detail="An audit is already running")
+
+    return {"started": True, "dry_run": dry_run}
+
+
+@router.post("/link_audit/stop", operation_id="stop_link_audit")
+def stop_link_audit() -> dict:
+    from program.services.streaming.link_audit import link_audit
+
+    link_audit.stop()
+
+    return {"stopping": True}
+
+
 @router.get("/playback_info/{item_id}")
 def get_playback_info(item_id: int, part: int = 0) -> PlaybackInfo:
     """

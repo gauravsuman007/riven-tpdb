@@ -110,5 +110,69 @@ box = Box({"1": EXPIRED}, [])
 _, a = run(box, repair=False)
 check("check-only never adds", a.state == "missing" and not box.added)
 
+box = Box({"1": EXPIRED, "2": LOADING}, ["2"])
+r, _ = run(box)
+r.remaps.clear()
+r.state.set("abc", linked=False)
+a = r.check("a.mp4", box)
+check("a sent release is followed under its new id", a.state == "recaching" and box.added == 1 and r.remaps == ["2"])
+
+from types import SimpleNamespace
+
+from program.services.streaming.link_audit import LinkAudit
+
+SETTINGS = SimpleNamespace(window_hours=6, spacing_minutes=10, max_per_run=2, max_active_downloads=2)
+
+
+class Account(Box):
+    def __init__(self, torrents, listings=None, adds=()):
+        super().__init__(listings or torrents, list(adds))
+        self.torrents = torrents
+
+    def all_torrents(self):
+        if isinstance(self.torrents, Exception):
+            raise self.torrents
+        return dict(self.torrents)
+
+
+def audit(account, ids, dry_run=False, repair_state="recaching"):
+    now = [1_000_000.0]
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+
+    rec = Recacher()
+    sent = []
+    rec.check = lambda name, box, repair=True: sent.append((name, now[0])) or SimpleNamespace(state=repair_state, message="m")
+    runner = LinkAudit(
+        repairer=rec, sleep=sleep, clock=lambda: now[0],
+        releases=lambda: [{"torrent_id": i, "filename": f"{i}.mp4", "title": i, "files": 1} for i in ids],
+    )
+    return runner.run(account, SETTINGS, dry_run), sent, waits
+
+
+account = Account({"1": HEALTHY, "2": EXPIRED, "3": EXPIRED, "4": EXPIRED})
+report, sent, _ = audit(account, ["1", "2", "3", "4"], dry_run=True)
+check("a dry run reports and sends nothing", len(report["broken"]) == 3 and report["healthy"] == 1 and not sent)
+
+report, sent, _ = audit(account, ["1", "2", "3", "4"])
+check("the nightly limit holds", len(sent) == 2 and report["finished_because"] == "reached the nightly limit")
+check("releases are spaced", sent[1][1] - sent[0][1] >= 600)
+
+busy = {"2": EXPIRED, "8": {**LOADING}, "9": {**LOADING}}
+report, sent, waits = audit(Account(busy), ["2"])
+check("nothing is sent while the slots are full", not sent and report["finished_because"] == "the night's window ended")
+
+report, sent, _ = audit(Account({}), ["1", "2"])
+check("an empty listing touches nothing", report["state"] == "failed" and not sent)
+
+report, sent, waits = audit(Account(RuntimeError("429")), ["1"])
+check("a failing TorBox is backed off from, then left", report["state"] == "failed" and not sent and sum(waits) >= 4500)
+
+report, sent, waits = audit(Account({str(i): EXPIRED for i in range(9)}), [str(i) for i in range(9)], repair_state="unknown")
+check("repeated failures end the run", report["finished_because"] == "TorBox kept failing" and len(sent) == 5)
+
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

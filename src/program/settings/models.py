@@ -75,6 +75,28 @@ class TorBoxModel(Observable):
     api_key: str = Field(default="", description="TorBox API key")
 
 
+class LinkAuditModel(Observable):
+    """The nightly look for releases TorBox has deleted."""
+
+    enabled: bool = Field(
+        default=True,
+        description="Every night, find library releases TorBox has deleted and send them again",
+    )
+    hour: int = Field(default=2, ge=0, le=23, description="Hour of the day (server time) the scan starts")
+    window_hours: int = Field(
+        default=6, ge=1, le=23, description="Stop sending releases after this many hours; the rest wait for the next night"
+    )
+    spacing_minutes: int = Field(
+        default=10, ge=2, description="Minutes to wait between two releases sent to TorBox"
+    )
+    max_per_run: int = Field(default=20, ge=1, description="Most releases to send to TorBox in one night")
+    max_active_downloads: int = Field(
+        default=2,
+        ge=1,
+        description="Send nothing while this many TorBox downloads are already running (leaves a slot for your own requests)",
+    )
+
+
 class DownloadersModel(Observable):
     video_extensions: list[str] = Field(
         default_factory=lambda: list[str](["mp4", "mkv", "avi"]),
@@ -122,6 +144,10 @@ class DownloadersModel(Observable):
             "Give up on an uncached torrent this many hours after the provider "
             "started fetching it"
         ),
+    )
+    link_audit: LinkAuditModel = Field(
+        default_factory=lambda: LinkAuditModel(),
+        description="Nightly repair of releases TorBox has deleted",
     )
     real_debrid: RealDebridModel = Field(
         default_factory=lambda: RealDebridModel(),

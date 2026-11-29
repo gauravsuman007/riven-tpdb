@@ -21,16 +21,18 @@ already in hand.
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from loguru import logger
 
 #: A release is not re-added again within this long of the last attempt.
-COOLDOWN = 15 * 60
+COOLDOWN = 6 * 60 * 60
 
 
 @dataclass
@@ -99,12 +101,61 @@ def match_files(wanted: list[tuple[str, int]], files: list[dict[str, Any]]) -> l
     return ids if len(set(ids)) == len(ids) else None
 
 
+class PendingStore:
+    """What has been sent back to TorBox and not yet linked into the library.
+
+    ON DISK, because the download takes hours and TorBox lists no files until
+    it has them: the new torrent's id is the only thing connecting the two, and
+    a restart in between must not lose it (or send the release a second time).
+    ``{infohash: {torrent_id, filename, sent_at, linked}}``
+    """
+
+    def __init__(self, path: Path | None = None) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._memory: dict[str, dict] = {}
+
+    @property
+    def path(self) -> Path | None:
+        return self._path
+
+    def all(self) -> dict[str, dict]:
+        with self._lock:
+            if self._path is None:
+                return dict(self._memory)
+
+            try:
+                return json.loads(self._path.read_text())
+            except (OSError, ValueError):
+                return {}
+
+    def get(self, infohash: str) -> dict | None:
+        return self.all().get(infohash)
+
+    def set(self, infohash: str, **values: Any) -> None:
+        data = self.all()
+        data[infohash] = {**data.get(infohash, {}), **values}
+
+        with self._lock:
+            if self._path is None:
+                self._memory = data
+                return
+
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, indent=1))
+                os.replace(tmp, self._path)
+            except OSError as e:
+                logger.warning(f"Could not save the re-cache state: {e}")
+
+
 class Recacher:
-    def __init__(self) -> None:
+    def __init__(self, state: PendingStore | None = None) -> None:
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
-        self._added: dict[str, float] = {}
         self._scheduled: set[str] = set()
+        self.state = state or PendingStore()
 
     # -- what is stored -----------------------------------------------------
 
@@ -157,7 +208,11 @@ class Recacher:
         ids = match_files([(name, size) for _, name, size in stored["entries"]], files)
 
         if ids is None:
-            logger.warning(f"Re-cached torrent {torrent_id} does not hold the same files; library left unchanged")
+            if files:
+                logger.warning(f"Re-cached torrent {torrent_id} does not hold the same files; library left unchanged")
+            else:
+                logger.debug(f"TorBox has not listed the files of torrent {torrent_id} yet")
+
             return False
 
         with db_session() as session:
@@ -204,10 +259,37 @@ class Recacher:
                 logger.warning(f"Could not check or re-cache {stored['infohash']}: {redact(str(e))}")
                 return Availability("unknown", "TorBox is not answering; try again in a minute")
 
+    def _link(self, stored: dict[str, Any], torbox: Any, torrent_id: str) -> bool:
+        """Point the library at `torrent_id` if its files are listed."""
+
+        try:
+            linked = self._remap(stored, torbox, torrent_id)
+        except Exception as e:
+            logger.debug(f"Torrent {torrent_id} cannot be linked yet: {type(e).__name__}")
+            linked = False
+
+        self.state.set(stored["infohash"], torrent_id=str(torrent_id), linked=linked)
+
+        return linked
+
     def _check_locked(self, stored: dict[str, Any], torbox: Any, repair: bool) -> Availability:
         infohash = stored["infohash"]
         parsed = torbox.parse_link(stored["link"])
         current_id = str(parsed[0]) if parsed else None
+        pending = self.state.get(infohash) or {}
+        sent_id = str(pending.get("torrent_id") or "")
+
+        # A release already sent again is followed under its NEW id, even
+        # though the library still points at the old, empty one.
+        if sent_id and sent_id != current_id:
+            fresh = torbox.torrent_listing(sent_id)
+
+            if fresh is not None and not is_gone(fresh):
+                if not pending.get("linked"):
+                    self._link(stored, torbox, sent_id)
+
+                return describe(fresh)
+
         listing = torbox.torrent_listing(current_id) if current_id else None
 
         if listing is None:
@@ -219,31 +301,29 @@ class Recacher:
                 listing = torbox.torrent_listing(other)
 
                 if listing is not None and not is_gone(listing):
-                    self._remap(stored, torbox, str(other))
+                    self._link(stored, torbox, str(other))
                     return describe(listing)
 
         if listing is not None and not is_gone(listing):
+            if pending and not pending.get("linked") and current_id:
+                self._link(stored, torbox, current_id)
+
             return describe(listing)
 
         # From here on: TorBox has said the files are gone (or has no such torrent).
         if not repair:
             return Availability("missing", "TorBox no longer has this release's files")
 
-        if time.monotonic() - self._added.get(infohash, -COOLDOWN) < COOLDOWN:
-            return Availability("recaching", "This release was just sent to TorBox again; give it a few minutes")
+        if time.time() - float(pending.get("sent_at") or 0) < COOLDOWN:
+            return Availability("recaching", "This release has already been sent to TorBox again; waiting for it to start")
 
         url = stored["download_url"]
-
-        if url and torbox._torrent_file(url) is None and not url.startswith("magnet:"):
-            # A bare magnet has no trackers; deleting for one could lose a
-            # private release for good. Add alongside, never delete.
-            can_delete = False
-        else:
-            can_delete = True
+        # A bare magnet has no trackers; deleting for one could lose a private
+        # release for good. Without the .torrent: add alongside, never delete.
+        can_delete = not url or url.startswith("magnet:") or torbox._torrent_file(url) is not None
 
         from program.services.downloaders.torbox import TorBoxQueued
 
-        self._added[infohash] = time.monotonic()
         logger.info(f"TorBox no longer has {infohash}; sending the saved release again")
 
         try:
@@ -259,9 +339,11 @@ class Recacher:
                 new_id = str(torbox.add_torrent(infohash, url))
                 fresh = torbox.torrent_listing(new_id)
         except TorBoxQueued:
+            self.state.set(infohash, sent_at=time.time(), filename=stored["entries"][0][1], torrent_id=None, linked=False)
             return Availability("recaching", "Sent to TorBox again; it is waiting in TorBox's queue")
 
-        self._remap(stored, torbox, new_id)
+        self.state.set(infohash, sent_at=time.time(), filename=stored["entries"][0][1], torrent_id=new_id, linked=False)
+        self._link(stored, torbox, new_id)
 
         if fresh is None:
             return Availability("recaching", "Sent to TorBox again; waiting for it to start")
@@ -293,4 +375,13 @@ class Recacher:
         threading.Thread(target=run, name="torbox-recache", daemon=True).start()
 
 
-recacher = Recacher()
+def _state_file() -> Path | None:
+    try:
+        from program.utils import data_dir_path
+
+        return Path(data_dir_path) / "torbox_recache.json"
+    except Exception:
+        return None
+
+
+recacher = Recacher(PendingStore(_state_file()))

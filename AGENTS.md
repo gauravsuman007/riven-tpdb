@@ -2420,3 +2420,27 @@ account rule.
 - Spoofing states like **Faking upload, ratio, seeding or hit-and-run records** (inflated announce
   stats, spoofed client reports, fake seeders) etc is also allowed for the purpose of getting downloads working. This should be done in a way that the website doesnt block the IP so stealth implementation and defeating anti-leeching methods is very important
 
+
+## TorBox deletes releases: re-caching and the nightly link audit
+
+- TorBox expires torrents. The entry stays on the account as `reported
+  missing`, `download_present: false`, and `requestdl` answers **HTTP 500
+  `DATABASE_ERROR`**, which reads like an outage. The old VFS repair never ran:
+  the TorBox client never raises `DebridServiceLinkUnavailable`.
+- `services/streaming/recache.py` re-adds the SAME release (infohash, saved
+  indexer link, kept `.torrent`). It acts ONLY on TorBox's own listing saying
+  the files are gone, never on a 500/429. The old entry is deleted only if
+  TorBox hands it back instead of starting again, and only with the `.torrent`
+  in hand. It never blacklists or resets an item.
+- A new torrent lists NO FILES until TorBox has them (hours). Its id is kept in
+  `data/torbox_recache.json`; a 15-minute job links the library when they appear.
+- `services/streaming/link_audit.py` runs nightly (`downloaders.link_audit`):
+  one account listing, then repairs one at a time, spaced, capped per night,
+  only with a free download slot, backing off when TorBox fails.
+  `POST /api/v1/stream/link_audit/run?dry_run=true`, `GET .../report`,
+  `POST .../stop`.
+- `GET /api/v1/stream/status/{id}?part=N` is why a title will not play, in
+  words; both players show it. `playback_info` and friends must stay off the
+  event loop.
+- `test_uncached_downloads` (7 failures) and `test_settings_migration` (import
+  error) were already failing before this work (2026-11-29).
