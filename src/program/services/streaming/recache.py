@@ -139,9 +139,18 @@ class PendingStore:
     def get(self, infohash: str) -> dict | None:
         return self.all().get(infohash)
 
+    def remove(self, infohash: str) -> None:
+        data = self.all()
+
+        if data.pop(infohash, None) is not None:
+            self._write(data)
+
     def set(self, infohash: str, **values: Any) -> None:
         data = self.all()
         data[infohash] = {**data.get(infohash, {}), **values}
+        self._write(data)
+
+    def _write(self, data: dict[str, dict]) -> None:
 
         with self._lock:
             if self._path is None:
@@ -269,14 +278,18 @@ class Recacher:
         stored = self._load(original_filename)
 
         if stored is None:
-            return Availability("unknown", "No saved TorBox release for this file")
+            return Availability("gone", "No saved TorBox release for this file (it may have been deleted)")
 
         with self._guard:
             lock = self._locks.setdefault(stored["infohash"], threading.Lock())
 
         with lock:
-            # Re-read under the lock: another caller may just have repointed it.
-            stored = self._load(original_filename) or stored
+            # Re-read under the lock: another caller may just have repointed it,
+            # or the title may have been deleted while this one waited.
+            stored = self._load(original_filename)
+
+            if stored is None:
+                return Availability("gone", "The title was deleted")
 
             try:
                 found = self._check_locked(stored, torbox, repair)

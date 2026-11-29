@@ -298,6 +298,14 @@ class LinkAudit:
             self._save(state="repairing", current=release["title"])
             found = self.repairer.check(release["filename"], torbox)
 
+            if found.state == "gone":
+                # Deleted from the library since the scan: out of the queue, and
+                # neither a failure nor one of tonight's sends.
+                self.report["skipped"].append({**release, "why": "deleted from the library"})
+                self.report["broken"] = [b for b in self.report.get("broken", []) if b.get("torrent_id") != release["torrent_id"]]
+                self._save()
+                continue
+
             if found.state == "unknown":
                 failures += 1
                 self.report["skipped"].append({**release, "why": found.message})
@@ -318,7 +326,8 @@ class LinkAudit:
             self._sleep(settings.spacing_minutes * 60)
             torrents = self._listing(torbox) or torrents
 
-        left = len(queue) - len(self.report["sent"])
+        gone = sum(1 for s in self.report["skipped"] if s.get("why") == "deleted from the library")
+        left = len(queue) - len(self.report["sent"]) - gone
         self._save(state="done", finished_because=reason, current=None, not_sent=left)
 
     # -- linking what has since arrived --------------------------------------

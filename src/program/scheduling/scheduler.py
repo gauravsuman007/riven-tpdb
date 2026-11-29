@@ -254,6 +254,10 @@ class ProgramScheduler:
         from program.services.streaming.link_audit import link_audit, loaded_torbox
 
         if torbox := loaded_torbox():
+            from program.services.streaming.torbox_cleanup import cleanup
+
+            # Deletions TorBox could not be told about at the time.
+            cleanup.run(torbox)
             link_audit.link_arrivals(torbox)
 
     def _schedule_services(self) -> None:

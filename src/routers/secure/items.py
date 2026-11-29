@@ -11,7 +11,9 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, object_session
 
+from program.services.streaming import torbox_cleanup
 from program.services.streaming.library_health import shown_state
+from program.services.streaming.link_audit import loaded_torbox
 from program.db import db_functions
 from program.db.db import db_session
 from program.media.collection import CollectionEntry
@@ -1699,6 +1701,10 @@ async def remove_item(
 
             logger.debug(f"Removing item with ID {item.id}")
 
+            # What TorBox may be doing for it, read while the rows still exist.
+            title = item.log_string
+            claims = torbox_cleanup.claims_of(item)
+
             # 1. Cancel active jobs (EventManager cancels children too)
             di[Program].em.cancel_job(item.id)
 
@@ -1745,6 +1751,8 @@ async def remove_item(
             session.commit()
 
             removed_ids.append(item_id)
+            # Leaves the re-download queue now; the TorBox side follows.
+            torbox_cleanup.cleanup.add(title, claims)
 
             logger.debug(f"Deleted item {item_id} from database")
 
@@ -1755,6 +1763,9 @@ async def remove_item(
                     logger.debug(f"Triggered media server refresh for {refresh_path}")
 
     logger.info(f"Successfully removed items: {removed_ids}")
+
+    if torbox := loaded_torbox():
+        torbox_cleanup.cleanup.start(torbox)
 
     return RemoveResponse(
         message=f"Removed items with ids {removed_ids}",

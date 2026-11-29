@@ -910,6 +910,33 @@ class TorBoxDownloader(DownloaderBase):
             offset += len(rows)
             time.sleep(pause)
 
+    def queued_torrents(self) -> list[dict]:
+        """Torrents waiting in TorBox's queue. Raises when it cannot be read."""
+
+        assert self.api
+
+        response = self.api.session.get("queued/getqueued", params={"type": "torrent"})
+        self._maybe_backoff(response)
+
+        if not response.ok:
+            raise TorBoxError(self._handle_error(response))
+
+        data = self._payload(response)
+
+        return [self._to_plain(row) for row in data] if isinstance(data, list) else []
+
+    def delete_queued(self, queued_id: int | str) -> None:
+        assert self.api
+
+        response = self.api.session.post(
+            "queued/controlqueued",
+            json={"queued_id": queued_id, "operation": "delete", "type": "torrent"},
+        )
+        self._maybe_backoff(response)
+
+        if not response.ok:
+            raise TorBoxError(self._handle_error(response))
+
     def torrent_listing(self, torrent_id: int | str) -> dict | None:
         """TorBox's own record of one torrent, or None if the account has no
         such torrent. Raises when TorBox cannot be asked: "not answering" must

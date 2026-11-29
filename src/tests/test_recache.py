@@ -205,5 +205,50 @@ runner = LinkAudit(repairer=rec, sleep=lambda s: None, health=own,
 runner.run(account, SETTINGS, dry_run=True)
 check("even a dry run marks what is deleted", own.torrents() == {"2": PENDING})
 
+from program.services.streaming.torbox_cleanup import Cleanup, choose
+
+RUNNING = {"hash": "aaa", "download_finished": False, "active": True}
+job = {"title": "t", "ids": ["1", "2"], "hashes": ["aaa", "bbb", "shared"]}
+account = {
+    "1": {**EXPIRED, "hash": "aaa"},
+    "2": RUNNING,
+    "3": {"hash": "bbb", "download_finished": True, "download_present": True},
+    "4": {**RUNNING, "hash": "shared"},
+    "5": {**RUNNING, "hash": "other"},
+}
+needed = {"ids": set(), "hashes": {"shared"}}
+removed, queued = choose(job, account, [{"id": 9, "hash": "BBB"}, {"id": 8, "hash": "other"}, {"id": 7, "hash": "shared"}], needed)
+check("only the deleted title's unfinished download goes", removed == ["2"] and queued == ["9"])
+check("a torrent the library still uses stays", choose(job, {"2": RUNNING}, [], {"ids": {"2"}, "hashes": set()}) == ([], []))
+
+
+class Slots:
+    def __init__(self, fail=False):
+        self.fail, self.deleted = fail, []
+
+    def all_torrents(self):
+        if self.fail:
+            raise RuntimeError("429")
+        return {"2": RUNNING}
+
+    def queued_torrents(self):
+        return []
+
+    def delete_torrent(self, torrent_id):
+        self.deleted.append(torrent_id)
+
+
+rec = Recacher()
+rec.state.set("aaa", torrent_id="2", filename="a.mp4", sent_at=1, linked=False)
+cleaner = Cleanup(repairer=rec, needed=lambda: {"ids": set(), "hashes": set()})
+cleaner.add("t", {"ids": ["2"], "hashes": ["aaa"]})
+check("deleting takes it out of the redownload queue at once", rec.state.get("aaa") is None)
+check("an unanswering TorBox keeps the job", cleaner.run(Slots(fail=True)) == 0 and len(cleaner.jobs()) == 1)
+box = Slots()
+check("the retry frees the slot and clears the job", cleaner.run(box) == 1 and box.deleted == ["2"] and not cleaner.jobs())
+
+report, sent, _ = audit(Account({"1": EXPIRED, "2": EXPIRED}), ["1", "2"], repair_state="gone")
+check("deleted titles are skipped without counting as failures or sends", report["finished_because"] == "done" and not report["sent"] and report["not_sent"] == 0)
+
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
