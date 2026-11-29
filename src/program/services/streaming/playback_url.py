@@ -31,6 +31,7 @@ from loguru import logger
 
 from program.db.db import db_session
 from program.media.media_entry import MediaEntry
+from program.services.streaming.recache import recacher
 
 # Anything the stored URL might be that an HTTP client cannot open. Providers
 # use these to mean "ask me for a real link"; they are not transport schemes.
@@ -129,6 +130,10 @@ def mint_url(original_filename: str) -> str | None:
             logger.warning(
                 f"Could not mint a playback URL for {original_filename}: {redact(str(e))}"
             )
+            # An expired TorBox torrent looks exactly like this. The check acts
+            # only if TorBox's listing confirms the files are gone.
+            if entry.provider == "torbox":
+                recacher.schedule(original_filename, getattr(service, "service", service))
             return None
 
         if not minted or not is_playable(minted.download):
@@ -291,3 +296,63 @@ def resolve(
         status_code=502,
         detail=f"Could not obtain a playable URL from {provider or 'the provider'}{scheme_note}",
     )
+
+
+def availability(item_id: int, part: int = 0) -> dict:
+    """Can this file be played right now, and if not, why -- for a person.
+
+    A player calls this when playback fails (or before handing a title to
+    another app), because a video element can only report "it did not work".
+    When TorBox has thrown the files away, asking also starts the re-cache.
+    """
+
+    from fastapi import HTTPException
+
+    def answer(playable: bool, state: str, message: str, progress: float | None = None) -> dict:
+        return {"playable": playable, "state": state, "message": message, "progress": progress}
+
+    reason = ""
+
+    try:
+        media = resolve(item_id, check=True, part=part)
+        status = probe_status(media.url)
+
+        if 0 < status < 400:
+            return answer(True, "ok", "Ready to play")
+
+        reason = f"the saved link answers HTTP {status}" if status else "the saved link cannot be reached"
+    except ProviderThrottled:
+        return answer(False, "throttled", "The debrid service is rate limiting this file. Try again in a few minutes.")
+    except HTTPException as refused:
+        if refused.status_code == 404:
+            return answer(False, "no_file", str(refused.detail))
+
+        reason = str(refused.detail)
+
+    with db_session() as session:
+        from program.media.item import MediaItem
+
+        item = session.get(MediaItem, item_id)
+        parts = item.media_parts if item else []
+        entry = parts[part] if 0 <= part < len(parts) else None
+        filename, provider = (entry.original_filename, entry.provider) if entry else (None, None)
+
+    service = _provider_service(provider)
+
+    if filename and provider == "torbox" and service:
+        found = recacher.check(filename, getattr(service, "service", service))
+
+        if found.state == "missing":
+            return answer(False, "missing", found.message + ". It could not be sent again yet.")
+
+        if found.state == "recaching":
+            return answer(False, "recaching", "TorBox had deleted this release. " + found.message + ".", found.progress)
+
+        if found.state == "present":
+            return answer(False, "provider_error", f"TorBox has the files but would not give a link ({reason}). Try again shortly.")
+
+        recacher.schedule(filename, getattr(service, "service", service))
+
+        return answer(False, "provider_error", f"{found.message} ({reason}).")
+
+    return answer(False, "provider_error", f"Could not get a playable link: {reason}")

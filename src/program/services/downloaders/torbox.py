@@ -869,6 +869,33 @@ class TorBoxDownloader(DownloaderBase):
 
         return None
 
+    def torrent_listing(self, torrent_id: int | str) -> dict | None:
+        """TorBox's own record of one torrent, or None if the account has no
+        such torrent. Raises when TorBox cannot be asked: "not answering" must
+        never read as "not there"."""
+
+        assert self.api
+
+        response = self.api.session.get(
+            "torrents/mylist",
+            params={"id": torrent_id, "bypass_cache": "true"},
+        )
+
+        self._maybe_backoff(response)
+
+        if response.status_code == 404:
+            return None
+
+        if not response.ok:
+            raise TorBoxError(self._handle_error(response))
+
+        data = self._payload(response)
+
+        if isinstance(data, list):
+            data = data[0] if data else None
+
+        return self._to_plain(data) if data else None
+
     def get_torrent_info(self, torrent_id: int | str) -> TorrentInfo:
         """Return normalized info for a torrent, with per-file download refs."""
 

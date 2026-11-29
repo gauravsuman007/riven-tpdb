@@ -396,6 +396,23 @@ def direct_playback(item_id: int, part: int = 0) -> DirectPlaybackModel:
     return DirectPlaybackModel(url=media.url)
 
 
+class AvailabilityModel(BaseModel):
+    """Why a file can or cannot be played, in words a viewer can read."""
+
+    playable: bool
+    state: str
+    message: str
+    progress: float | None = None
+
+
+@router.get("/status/{item_id}", operation_id="get_playback_availability")
+def get_playback_availability(item_id: int, part: int = 0) -> AvailabilityModel:
+    """Asked by a player when playback fails. Starts a TorBox re-cache when the
+    provider has deleted the release. A plain ``def``: it blocks on the provider."""
+
+    return AvailabilityModel(**playback_url.availability(item_id, part))
+
+
 @router.get("/playback_info/{item_id}")
 def get_playback_info(item_id: int, part: int = 0) -> PlaybackInfo:
     """
