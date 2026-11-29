@@ -2444,3 +2444,8 @@ account rule.
   event loop.
 - `test_uncached_downloads` (7 failures) and `test_settings_migration` (import
   error) were already failing before this work (2026-11-29).
+- Deleting a title (`services/streaming/torbox_cleanup.py`): claims are read
+  BEFORE the rows go; it leaves the redownload queue at once; on TorBox only
+  its UNFINISHED torrents and queued entries are deleted, never one the
+  remaining library points at or is waiting for. The job is on disk until
+  TorBox has done it; the 15-minute job retries.
