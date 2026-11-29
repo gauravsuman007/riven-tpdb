@@ -7,6 +7,7 @@ from typing import Annotated
 
 import httpx
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, HTTPException, Path, Request, Response
 from fastapi.responses import StreamingResponse
 from kink import di
@@ -159,7 +160,7 @@ async def stream_file(
     cases surfaced as a flat 502 with no attempt to recover.
     """
 
-    media = playback_url.resolve(item_id, part=part)
+    media = await run_in_threadpool(playback_url.resolve, item_id, part=part)
     forward_headers = _build_forward_headers(request)
     key = media.filename
 
@@ -210,7 +211,9 @@ async def stream_file(
                         f"Upstream rejected the stored link for item {item_id} "
                         f"({status_code}); re-minting"
                     )
-                    media = playback_url.resolve(item_id, force=True, part=part)
+                    media = await run_in_threadpool(
+                        playback_url.resolve, item_id, force=True, part=part
+                    )
                     continue
 
                 raise HTTPException(
@@ -394,7 +397,7 @@ def direct_playback(item_id: int, part: int = 0) -> DirectPlaybackModel:
 
 
 @router.get("/playback_info/{item_id}")
-async def get_playback_info(item_id: int, part: int = 0) -> PlaybackInfo:
+def get_playback_info(item_id: int, part: int = 0) -> PlaybackInfo:
     """
     Describe what the file actually contains, so the client can choose a mode.
 
@@ -403,6 +406,12 @@ async def get_playback_info(item_id: int, part: int = 0) -> PlaybackInfo:
     path regardless of what they were playing. The decision belongs here, on
     real codec data, with the client confirming direct play against its own
     canPlayType.
+
+    A plain ``def`` on purpose, so FastAPI runs it in the threadpool. Resolving
+    the link and running ffprobe both block for as long as the provider takes
+    (ffprobe's own limit is a minute), and as ``async def`` they ran ON THE
+    EVENT LOOP: a title whose links would not mint froze the entire API,
+    health check included, while a player probed its five files.
     """
 
     media = _resolve_checked(item_id, part)
@@ -433,7 +442,7 @@ async def stream_remux(
     sits at the end).
     """
 
-    media = _resolve_checked(item_id, part)
+    media = await run_in_threadpool(_resolve_checked, item_id, part)
     cmd = transcode.build_remux_command(media.url, start_time=t, copy_audio=copy_audio)
 
     process = await asyncio.create_subprocess_exec(
@@ -476,8 +485,10 @@ async def get_hls_playlist(item_id: int, part: int = 0):
     actually produces.
     """
 
-    media = _resolve_checked(item_id, part)
-    result = transcode.probe(media.url, cache_key=media.filename)
+    media = await run_in_threadpool(_resolve_checked, item_id, part)
+    result = await run_in_threadpool(
+        transcode.probe, media.url, cache_key=media.filename
+    )
 
     return Response(
         content=transcode.build_playlist(result.duration),
@@ -499,8 +510,10 @@ async def get_hls_segment(item_id: int, seq: int, part: int = 0) -> Response:
     if seq < 0:
         raise HTTPException(status_code=400, detail="Invalid segment")
 
-    media = _resolve_checked(item_id, part)
-    result = transcode.probe(media.url, cache_key=media.filename)
+    media = await run_in_threadpool(_resolve_checked, item_id, part)
+    result = await run_in_threadpool(
+        transcode.probe, media.url, cache_key=media.filename
+    )
 
     data = await _session_manager.segment(
         # Per PART, not per item: two parts of one release transcoding at
