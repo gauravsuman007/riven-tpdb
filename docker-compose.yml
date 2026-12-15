@@ -11,6 +11,13 @@ services:
         security_opt:
             - apparmor:unconfined
         shm_size: 1024m
+        # A ceiling, not a target. The backend once grew to 2.5 GB over two
+        # weeks on a 9.5 GB host and pushed everything else into swap; with a
+        # limit the worst case is this container restarting (restart policy
+        # above) instead of starving its neighbours. No swap beyond it, for
+        # the same reason. Tighten once `docker stats` shows the steady state.
+        mem_limit: 2g
+        memswap_limit: 2g
         devices:
             - /dev/fuse
         environment:
