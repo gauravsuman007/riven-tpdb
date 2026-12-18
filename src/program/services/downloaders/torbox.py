@@ -1041,7 +1041,10 @@ class TorBoxDownloader(DownloaderBase):
 
         response = self.api.session.post(
             "torrents/controltorrent",
-            data={"torrent_id": torrent_id, "operation": "delete"},
+            # JSON, with a numeric id. TorBox now refuses a form-encoded body
+            # with 422 VALIDATION_ERROR ("Input should be a valid dictionary"),
+            # which kept every cleanup of an unfinished download retrying forever.
+            json={"torrent_id": int(torrent_id), "operation": "delete"},
         )
 
         self._maybe_backoff(response)
