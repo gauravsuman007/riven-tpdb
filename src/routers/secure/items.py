@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, object_session
 
+from program import recycle
 from program.services.streaming import torbox_cleanup
 from program.services.streaming.library_health import shown_state
 from program.services.streaming.link_audit import loaded_torbox
@@ -1651,6 +1652,15 @@ async def remove_item(
         IdListPayload,
         Body(description="Remove items payload"),
     ],
+    permanent: Annotated[
+        bool,
+        Query(
+            description=(
+                "Skip the recycle bin: delete for good and release the TorBox "
+                "downloads now. Without it the title is set aside and can be restored."
+            ),
+        ),
+    ] = False,
 ) -> RemoveResponse:
     """
     Remove one or more media items identified by their IDs.
@@ -1746,13 +1756,18 @@ async def remove_item(
             if services.filesystem.riven_vfs:
                 services.filesystem.riven_vfs.remove(item)
 
-            # 4. Delete from database using ORM
+            # 4. Set it aside (same transaction as the delete), then delete.
+            binned = None if permanent else recycle.snapshot(session, item, claims)
             session.delete(item)
             session.commit()
 
             removed_ids.append(item_id)
-            # Leaves the re-download queue now; the TorBox side follows.
-            torbox_cleanup.cleanup.add(title, claims)
+
+            if permanent:
+                # Leaves the re-download queue now; the TorBox side follows.
+                torbox_cleanup.cleanup.add(title, claims)
+            else:
+                logger.info(f"Moved {title} to the recycle bin (#{binned.id if binned else '?'})")
 
             logger.debug(f"Deleted item {item_id} from database")
 
@@ -1764,13 +1779,188 @@ async def remove_item(
 
     logger.info(f"Successfully removed items: {removed_ids}")
 
-    if torbox := loaded_torbox():
+    if permanent and (torbox := loaded_torbox()):
         torbox_cleanup.cleanup.start(torbox)
 
     return RemoveResponse(
         message=f"Removed items with ids {removed_ids}",
         ids=removed_ids,
     )
+
+
+class RecycledEntry(BaseModel):
+    id: int
+    original_id: int
+    type: str
+    title: str | None
+    year: int | None
+    poster_path: str | None
+    tpdb_id: str | None
+    release: str | None
+    deleted_at: str
+    files: int
+
+
+class RecycleListResponse(BaseModel):
+    items: list[RecycledEntry]
+
+
+class RecycleIdsPayload(BaseModel):
+    ids: Annotated[list[int], Field(description="Recycle bin entry ids (not library ids)")]
+
+
+class RecycleActionResponse(BaseModel):
+    message: str
+    ids: list[int]
+    failed: dict[int, str] = {}
+
+
+@router.get(
+    "/recycle",
+    summary="Recycle bin",
+    description="Titles deleted from the library that can still be restored, newest first.",
+    operation_id="list_recycled",
+    response_model=RecycleListResponse,
+)
+async def list_recycled() -> RecycleListResponse:
+    with db_session() as session:
+        rows = session.execute(
+            select(
+                recycle.RecycledItem.id,
+                recycle.RecycledItem.original_id,
+                recycle.RecycledItem.type,
+                recycle.RecycledItem.title,
+                recycle.RecycledItem.year,
+                recycle.RecycledItem.poster_path,
+                recycle.RecycledItem.tpdb_id,
+                recycle.RecycledItem.release,
+                recycle.RecycledItem.deleted_at,
+                recycle.RecycledItem.snapshot["tables"]["MediaEntry"].label("media"),
+            ).order_by(recycle.RecycledItem.deleted_at.desc())
+        ).all()
+
+        return RecycleListResponse(
+            items=[
+                RecycledEntry(
+                    id=r.id,
+                    original_id=r.original_id,
+                    type=r.type,
+                    title=r.title,
+                    year=r.year,
+                    poster_path=r.poster_path,
+                    tpdb_id=r.tpdb_id,
+                    release=r.release,
+                    deleted_at=to_iso_utc(r.deleted_at) or "",
+                    files=len(r.media or []),
+                )
+                for r in rows
+            ]
+        )
+
+
+@router.post(
+    "/recycle/restore",
+    summary="Restore from the recycle bin",
+    description=(
+        "Puts titles back in the library with the release, debrid links and "
+        "streams they had, then checks TorBox for them straight away and "
+        "re-adds any whose files it has dropped."
+    ),
+    operation_id="restore_recycled",
+    response_model=RecycleActionResponse,
+)
+async def restore_recycled(payload: RecycleIdsPayload) -> RecycleActionResponse:
+    restored: list[int] = []
+    failed: dict[int, str] = {}
+    to_check: list[str] = []
+    fresh: list[int] = []
+    services = di[Program].services
+
+    for bin_id in payload.ids:
+        with db_session() as session:
+            row = session.get(recycle.RecycledItem, bin_id)
+
+            if not row:
+                failed[bin_id] = "Not in the recycle bin"
+                continue
+
+            try:
+                done = recycle.restore(session, row)
+                session.commit()
+            except recycle.RestoreError as e:
+                session.rollback()
+                failed[bin_id] = str(e)
+                continue
+            except Exception as e:
+                session.rollback()
+                logger.exception(f"Could not restore recycle bin entry {bin_id}")
+                failed[bin_id] = f"Restore failed: {e}"
+                continue
+
+            restored.append(bin_id)
+            recycle.release_cleanup(done["title"], done["hashes"])
+            to_check += done["entries"]
+
+            item = session.get(MediaItem, done["item_id"])
+
+            if item and services and services.filesystem.riven_vfs:
+                try:
+                    leaves = (
+                        [e for s in item.seasons for e in s.episodes]
+                        if isinstance(item, Show)
+                        else [item]
+                    )
+
+                    for leaf in leaves:
+                        if leaf.media_entry:
+                            services.filesystem.riven_vfs.add(leaf)
+
+                    session.commit()
+                except Exception as e:
+                    logger.warning(f"Restored {done['title']} but could not mount it yet: {e}")
+
+            if not done["has_files"]:
+                fresh.append(done["item_id"])
+
+    # Never downloaded: the normal pipeline takes it from here.
+    for item_id in fresh:
+        di[Program].em.add_event(Event(emitted_by="Restore", item_id=item_id))
+
+    recycle.check_availability(to_check)
+
+    return RecycleActionResponse(
+        message=f"Restored {len(restored)} title(s)",
+        ids=restored,
+        failed=failed,
+    )
+
+
+@router.delete(
+    "/recycle",
+    summary="Delete from the recycle bin for good",
+    description="Forgets the titles and releases their unfinished TorBox downloads. Cannot be undone.",
+    operation_id="purge_recycled",
+    response_model=RecycleActionResponse,
+)
+async def purge_recycled(
+    payload: Annotated[RecycleIdsPayload, Body(description="Entries to delete for good")],
+) -> RecycleActionResponse:
+    purged: list[int] = []
+
+    with db_session() as session:
+        for bin_id in payload.ids:
+            row = session.get(recycle.RecycledItem, bin_id)
+
+            if not row:
+                continue
+
+            recycle.purge(row)
+            session.delete(row)
+            purged.append(bin_id)
+
+        session.commit()
+
+    return RecycleActionResponse(message=f"Deleted {len(purged)} title(s) for good", ids=purged)
 
 
 class StreamsResponse(MessageResponse):

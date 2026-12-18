@@ -37,6 +37,9 @@ def get_base_metadata() -> MetaData:
     from program.rails import (
         RailLayout,  # pyright: ignore[reportUnusedImport]
     )
+    from program.recycle import (
+        RecycledItem,  # pyright: ignore[reportUnusedImport]
+    )
     from program.scheduling import (
         ScheduledTask,  # pyright: ignore[reportUnusedImport]
     )

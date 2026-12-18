@@ -2449,3 +2449,25 @@ account rule.
   its UNFINISHED torrents and queued entries are deleted, never one the
   remaining library points at or is waiting for. The job is on disk until
   TorBox has done it; the 15-minute job retries.
+
+## Recycle bin (`program/recycle`)
+
+`DELETE /items/remove` snapshots the title into `RecycledItem` (all owned rows
+as JSON, plus its TorBox claims) in the same transaction as the delete, then
+deletes as before. It does NOT queue TorBox cleanup any more: a binned title's
+torrents are left alone. `?permanent=true` skips the bin and cleans up at once.
+
+- **Why a snapshot table, not a `deleted` flag:** a flag would have to be
+  honoured by every query (scraper, state machine, link audit, nightly re-cache,
+  VFS, recommendations). Miss one and a "deleted" title is re-downloaded. With
+  no row in the library tables there is nothing for any of them to find.
+- `POST /items/recycle/restore` re-inserts the rows under their ORIGINAL ids
+  (refused if the id or its tpdb_id is taken), re-links collection entries,
+  mounts the VFS entries, drops matching jobs from `torbox_cleanup.json`, then
+  runs `recacher.check` per TorBox file on a thread -- which re-adds releases
+  TorBox has dropped. A title that never downloaded gets a pipeline event.
+- `DELETE /items/recycle` = delete for good: hands the stored claims to
+  `torbox_cleanup`.
+- Restore writes only columns the table still has, so a later migration that
+  drops a column does not strand old bin entries.
+- Tests: `src/tests/test_recycle.py` (SQLite stand-in tables).
