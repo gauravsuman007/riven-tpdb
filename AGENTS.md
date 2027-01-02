@@ -2471,3 +2471,15 @@ torrents are left alone. `?permanent=true` skips the bin and cleans up at once.
 - Restore writes only columns the table still has, so a later migration that
   drops a column does not strand old bin entries.
 - Tests: `src/tests/test_recycle.py` (SQLite stand-in tables).
+
+## TPDB page size: 25 is the ceiling
+
+TPDB answers **422** to `per_page` above 25 (first seen 2027-01-01), which took
+search down: the UI asked for 40. `TpdbApi._get` clamps every request and
+`_get_list` assembles larger listing pages from several upstream ones, so
+callers may keep asking for any size. Do not call `session.get` around them.
+
+Browsing hid it for a while, because listings fall back to stale cache on any
+upstream error and search has none for a new query. A `serving a stale cached
+response` warning carrying a 4xx means our request is wrong, not that TPDB is
+down.

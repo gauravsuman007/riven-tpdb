@@ -13,6 +13,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType
+from urllib.parse import parse_qs, urlsplit
 
 SRC = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SRC))
@@ -107,10 +108,10 @@ def _test_numeric_string_needs_no_lookup():
 def _test_unfiltered_listing_sends_no_site_param():
     captured: list[str] = []
     api = _client([{"data": [SCENE_FIXTURE]}], captured)
-    api.list_scenes(page=2, per_page=50)
+    api.list_scenes(page=2, per_page=20)
 
     assert "site_id" not in captured[0], captured
-    assert "page=2" in captured[0] and "per_page=50" in captured[0], captured
+    assert "page=2" in captured[0] and "per_page=20" in captured[0], captured
 
 
 def _test_text_search_uses_q():
@@ -127,10 +128,10 @@ def _test_list_movies_and_tags():
     captured: list[str] = []
     api = _client([{"data": [SCENE_FIXTURE]}, {"data": [TAG_FIXTURE]}], captured)
     api.list_movies(page=3)
-    tags = api.list_tags(per_page=100)
+    tags = api.list_tags(per_page=20)
 
     assert captured[0].startswith("movies?") and "page=3" in captured[0], captured
-    assert captured[1].startswith("tags?") and "per_page=100" in captured[1], captured
+    assert captured[1].startswith("tags?") and "per_page=20" in captured[1], captured
     assert tags[0].name == "Massage"
 
 
@@ -235,6 +236,93 @@ def _test_add_to_collection_raises_with_status():
         assert exc.status_code == 422, exc.status_code
     else:
         raise AssertionError("expected TpdbApiError")
+
+
+def _strict_client(total: int, captured: list[str], fail_from_page: int | None = None):
+    """A fake TPDB that enforces its real page limit, as the live one does."""
+
+    class FakeResp:
+        def __init__(self, status, body):
+            self.status_code = status
+            self._body = body
+            self.text = str(body)
+
+        def json(self):
+            return self._body
+
+    api = api_mod.TpdbApi(api_token="x")
+
+    def fake_get(url):
+        captured.append(url)
+        query = parse_qs(urlsplit(url).query)
+        page = int(query.get("page", ["1"])[0])
+        size = int(query.get("per_page", ["20"])[0])
+
+        if size > 25:
+            return FakeResp(
+                422, {"message": "The per page field must not be greater than 25."}
+            )
+
+        if fail_from_page is not None and page >= fail_from_page:
+            return FakeResp(429, {"message": "rate limited"})
+
+        ids = range((page - 1) * size, min(page * size, total))
+
+        return FakeResp(200, {"data": [{"id": str(i), "title": f"T{i}"} for i in ids]})
+
+    api.session.get = fake_get
+    return api
+
+
+def _test_no_request_ever_exceeds_the_page_limit():
+    """Regression: TPDB answers 422 over 25, which broke search outright."""
+
+    for call in (
+        lambda api: api.search_scenes_text("x", per_page=40),
+        lambda api: api.search_movies_text("x", per_page=40),
+        lambda api: api.list_scenes(per_page=40),
+        lambda api: api.list_movies(per_page=100),
+        lambda api: api.list_collected_scenes(per_page=100),
+        lambda api: api.list_collected_movies(per_page=100),
+        lambda api: api.list_tags(per_page=100),
+    ):
+        captured: list[str] = []
+        call(_strict_client(200, captured))
+        sizes = [int(parse_qs(urlsplit(u).query)["per_page"][0]) for u in captured]
+
+        assert sizes and max(sizes) <= 25, captured
+
+
+def _test_large_listing_page_is_assembled_from_several():
+    api = _strict_client(200, [])
+
+    first = [s.id for s in api.list_scenes(page=1, per_page=40)]
+    second = [s.id for s in api.list_scenes(page=2, per_page=40)]
+
+    assert first == [str(i) for i in range(40)], first
+    assert second == [str(i) for i in range(40, 80)], second
+
+
+def _test_large_listing_stops_at_the_end():
+    captured: list[str] = []
+    scenes = _strict_client(30, captured).list_scenes(per_page=100)
+
+    assert len(scenes) == 30 and len(captured) == 2, captured
+
+
+def _test_later_page_failing_keeps_the_earlier_ones():
+    scenes = _strict_client(200, [], fail_from_page=2).list_scenes(per_page=100)
+
+    assert len(scenes) == 25, len(scenes)
+
+
+def _test_first_page_failing_still_raises():
+    try:
+        _strict_client(200, [], fail_from_page=1).list_scenes(per_page=100)
+    except api_mod.TpdbApiError as exc:
+        assert exc.status_code == 429, exc
+    else:
+        raise AssertionError("an outage was reported as an empty catalogue")
 
 
 def check(name, fn):

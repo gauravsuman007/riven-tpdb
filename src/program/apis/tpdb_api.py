@@ -39,6 +39,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from program.utils.request import SmartSession
 
 
+# The largest page TPDB serves. Asking for more is a 422 (enforced since
+# January 2027), not a shorter page.
+MAX_PER_PAGE = 25
+
+
 class TpdbApiError(Exception):
     """Base exception for TPDB API errors.
 
@@ -471,6 +476,42 @@ class TpdbApi:
         except OSError as exc:
             logger.debug(f"TPDB cache size enforcement failed: {exc}")
 
+    def _get_list(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+        """`_get` for a listing whose page may be bigger than TPDB allows.
+
+        Page ``page`` of size ``per_page`` is assembled from upstream pages of
+        `MAX_PER_PAGE`, so a caller asking for 100 still gets 100 rather than a
+        silent quarter of them.
+        """
+
+        size = params.get("per_page")
+
+        if not size or size <= MAX_PER_PAGE:
+            return self._get(path, params)
+
+        start = ((params.get("page") or 1) - 1) * size
+        first, skip = divmod(start, MAX_PER_PAGE)
+        records: list[Any] = []
+
+        for page in range(first + 1, (start + size - 1) // MAX_PER_PAGE + 2):
+            try:
+                body = self._get(
+                    path, {**params, "page": page, "per_page": MAX_PER_PAGE}
+                )
+            except TpdbApiError:
+                # A later page failing must not lose the pages already read.
+                if records:
+                    break
+                raise
+
+            batch = body.get("data") or []
+            records.extend(batch)
+
+            if len(batch) < MAX_PER_PAGE:
+                break
+
+        return {"data": records[skip : skip + size]}
+
     def _get(
         self,
         path: str,
@@ -480,6 +521,10 @@ class TpdbApi:
 
         if params:
             clean = {key: value for key, value in params.items() if value not in (None, "")}
+
+            # TPDB answers 422 to anything larger, which fails the whole call.
+            if "per_page" in clean:
+                clean["per_page"] = min(clean["per_page"], MAX_PER_PAGE)
 
             if clean:
                 url = f"{path}?{urlencode(clean)}"
@@ -665,7 +710,7 @@ class TpdbApi:
         """
 
         resolved = self.resolve_site_id(site_id) if site_id is not None else None
-        data = self._get(
+        data = self._get_list(
             "scenes",
             {"site_id": resolved, "page": page, "per_page": per_page},
         )
@@ -680,7 +725,7 @@ class TpdbApi:
         """List movies newest-first, optionally restricted to one site."""
 
         resolved = self.resolve_site_id(site_id) if site_id is not None else None
-        data = self._get(
+        data = self._get_list(
             "movies",
             {"site_id": resolved, "page": page, "per_page": per_page},
         )
@@ -784,7 +829,7 @@ class TpdbApi:
         feed.
         """
 
-        data = self._get(
+        data = self._get_list(
             "movies", {"is_collected": "true", "page": page, "per_page": per_page}
         )
         return self._parse_many(data, TpdbMovie)
@@ -796,7 +841,7 @@ class TpdbApi:
     ) -> list[TpdbScene]:
         """Scenes in the authenticated user's TPDB collection."""
 
-        data = self._get(
+        data = self._get_list(
             "scenes", {"is_collected": "true", "page": page, "per_page": per_page}
         )
         return self._parse_many(data, TpdbScene)
@@ -918,7 +963,7 @@ class TpdbApi:
     ) -> list[TpdbTag]:
         """List the tag vocabulary (~2.6k entries, paginated)."""
 
-        data = self._get("tags", {"page": page, "per_page": per_page})
+        data = self._get_list("tags", {"page": page, "per_page": per_page})
         return self._parse_many(data, TpdbTag)
 
     # Performers
